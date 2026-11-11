@@ -30,7 +30,12 @@ import pystray
 
 import autostart
 import sakura
-from fluent_shell import FluentShell
+
+# WinUI3 (Microsoft.UI.Xaml) shared UI shell. The old fluent_shell.py copy
+# stays in this folder as a backup but is no longer imported.
+from pathlib import Path as _Path
+sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
+from winui3_ui import FluentShell  # noqa: E402
 
 # ----------------------------- 配置 -----------------------------
 POLL_INTERVAL = 30          # 正常轮询间隔（秒）
@@ -348,6 +353,8 @@ class App:
         self._ui_snapshot = None
         # 窗口常驻 + 按需刷新: 不再用 40ms 定时器轮询事件标志
         self._show_requested = False
+        self._want_exit = False          # 托盘线程置位, 由 UI 线程心跳执行关窗
+        self.window_only = "--window" in sys.argv[1:]
         self._visible = False
         self._data_version = 0
         self._rendered = {}
@@ -462,42 +469,52 @@ class App:
         self.ui_thread.start()
 
     def _run_window(self):
+        """WinUI3 UI 线程: 预建窗口并隐藏, 托盘线程只置标志不碰控件。"""
         try:
             icon = sakura.draw_sakura(64)
         except Exception:
             icon = None
         try:
-            shell = FluentShell(
+            # Application.start() 在构造里接管当前线程, 不再返回, 所以
+            # 原来放在构造之后的初始化全部挪到 on_ready 回调里。
+            FluentShell(
                 title="无线设备电量", app_name="电量",
                 subtitle="无线设备电量详情",
                 pages=[("dev", "设备电量", "每 30 秒自动刷新"),
                        ("about", "说明", "托盘菜单里可开启开机自启")],
                 width=560, height=600, mode="system", icon=icon,
-                builder=self._build_window)
-            shell.switch("dev", anim=False)
-            self.shell = shell
-            self.win = shell.root
-            self.win.protocol("WM_DELETE_WINDOW", self._hide_window)
-            self._rendered.clear()
-            self._rendered_rows = 0
-            self._rendered_version = -1
-            self._refresh_labels()        # 先填好内容再显示, 避免白屏一闪
-            self.win.withdraw()
-            self.win.after(60, self._ui_tick)
-            shell.mainloop()
+                builder=self._build_window,
+                on_ready=self._on_window_ready,
+                start_hidden=True)
         except Exception as e:
             log("窗口线程异常: %r" % (e,))
             self.win = None
             self.shell = None
 
-    def _ui_tick(self):
-        """低频心跳: 平时 1 秒一次只看两个变量, 点开窗口后短暂提速到 120ms。
+    def _on_window_ready(self, shell):
+        self.shell = shell
+        self.win = shell.root
+        self.win.protocol("WM_DELETE_WINDOW", self._hide_window)
+        self._rendered.clear()
+        self._rendered_rows = 0
+        self._rendered_version = -1
+        self._refresh_labels()        # 先填好内容再显示, 避免白屏一闪
+        shell.hide_window()
+        self.win.after(60, self._ui_tick)
 
-        旧实现是 40ms 永久轮询 25 次/秒, 一直占用事件循环, 拖动窗口明显掉帧。
-        """
+    def _ui_tick(self):
+        """低频心跳: 平时 250ms 一次只看两个标志, 点开窗口后提速到 110ms。"""
         win = self.win
         if win is None:
             return
+        # 退出请求只能在这里执行: 这是 WinUI3 UI 线程, 只有它能安全关窗。
+        # 托盘线程直接调 WinRT 控件会把命令投给 UI 线程并等回执, 会死锁。
+        if self._want_exit:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            return                      # 不再调度, mainloop 结束后线程自然退出
         if self._show_requested:
             self._show_requested = False
             try:
@@ -517,8 +534,18 @@ class App:
             pass
 
     def _hide_window(self):
-        """关闭按钮只隐藏: 下次点托盘秒开, 也不丢当前页面。"""
+        """关闭按钮只隐藏: 下次点托盘秒开, 也不丢当前页面。
+
+        --window 模式没有托盘图标, 隐藏了就再也叫不出来(只剩任务管理器),
+        这种情况直接销毁窗口让进程退出。
+        """
         self._visible = False
+        if self.window_only:
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+            return
         try:
             self.win.withdraw()
         except Exception:
@@ -644,15 +671,31 @@ class App:
             pass
 
     def quit(self, *_):
+        """托盘菜单「退出」。
+
+        ⚠ 这里运行在 pystray 的消息循环线程, 而 WinUI3 窗口建在 BatteryWindow
+        线程 —— 任何 WinRT 控件调用都不能碰(跨线程调用会投给 UI 线程等回执,
+        实测会永久阻塞, 托盘菜单卡死)。正确做法: 这里只置标志, 让 UI 线程
+        自己的心跳去关窗, 最后 os._exit(0) 兜底结束所有线程。
+        """
         global quit_flag
         quit_flag = True
-        if self.win:
-            try:
-                self.win.destroy()
-            except Exception:
-                pass
-        self.tray.stop()
-        sys.exit(0)
+        self._want_exit = True
+
+        # 给 UI 线程一点时间自己 destroy 并收尾(隐藏时心跳 250ms, 含建窗余量)
+        t = self.ui_thread
+        deadline = time.time() + 2.0
+        while t is not None and t.is_alive() and time.time() < deadline:
+            time.sleep(0.02)
+
+        try:
+            self.tray.stop()
+        except Exception:
+            pass
+        log("收到退出请求, 进程结束")
+        # os._exit 兜底: 不走 sys.exit(0) —— 它会被 pystray 主循环里的裸 except
+        # 吞掉, 也不能结束其他线程, 正是"点了没反应"的另一半原因。
+        os._exit(0)
 
     def run(self):
         threading.Thread(target=self.poll_loop, daemon=True).start()
