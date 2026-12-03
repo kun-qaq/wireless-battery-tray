@@ -7,7 +7,7 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all
 
 ROOT = Path(SPECPATH)
-SHARED = ROOT.parent
+SHARED = ROOT.parent.parent
 NAME = "WirelessBatteryTray"
 
 datas, binaries, hiddenimports = [], [], []

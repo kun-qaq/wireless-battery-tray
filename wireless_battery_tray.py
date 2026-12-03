@@ -11,8 +11,11 @@
          响应 [02 12 01 00 <电量%>] （响应尾为设备计算，无需校验）
   K98  : 走 output report 0x13（usage page 0xFF02），帧格式 [13 cmd ... checksum]，
          校验 = 前面所有字节求和取低 8 位。
-         设备每约 11 秒自发推送一帧 [13 0A 01 00 04 05 <电量%> 10 ...]，
+         设备每约 11 秒自发推送一帧 [13 0A 01 00 04 05 <电量%> <标志> ...]，
          发 cmd 0x05 可以让它立刻补发一帧（比死等推送快得多）。
+         04 05 是固定值（充电前后都不变），不是电压；第 6 字节是百分比电量，
+         第 7 字节 bit4(0x10)=充电中、0x01=放电（2026-12-03 插线实测：
+         充电 90 秒内电量 49%→52%，标志始终 0x10）。
          注意：feature report 0x06（0xFF04）三个 0x64 是固件固定参数，不是电量，
          照它读会永远显示 100%。
   G304 : HID++ 2.0 标准电池特性 0x1000（BATTERY_LEVEL_STATUS），
@@ -34,7 +37,7 @@ import sakura
 # WinUI3 (Microsoft.UI.Xaml) shared UI shell. The old fluent_shell.py copy
 # stays in this folder as a backup but is no longer imported.
 from pathlib import Path as _Path
-sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(_Path(__file__).resolve().parent.parent.parent))
 from winui3_ui import FluentShell  # noqa: E402
 
 # ----------------------------- 配置 -----------------------------
@@ -208,6 +211,7 @@ class K98Reader:
         try:
             # 读写必须共用同一个句柄：两个句柄同时读会让推送帧被另一个句柄吞掉
             best = None
+            charging = False
             for _ in range(self.TRIES):
                 drain(dev, 0.02)        # 清掉上一轮的残留帧
                 try:
@@ -216,22 +220,28 @@ class K98Reader:
                     log("K98: 写入失败 %s" % e)
                     break
                 for r in drain(dev, self.WAIT):
-                    # 13 0A 01 00 <V高> <V低> <电量%> 10 ...
-                    if len(r) > 6 and r[0] == 0x13 and r[1] == 0x0A:
+                    # 13 0A 01 00 04 <类型位> <载荷> <标志> ...
+                    # r[5] 是消息类型位，必须先认它再决定 r[6] 怎么解释
+                    #   (mchose.md §1.3 血泪教训)：
+                    #   0x05 = 电量推送 → r[6] 是电量%，r[7] bit4 = 充电中
+                    #   0x02 = 设备状态通知 → r[6] 是 payload，不是电量！
+                    # 旧代码不看 r[5]，把 13 0A ... 04 02 01 的 payload 0x01
+                    # 当成 1% 电量上报，2026-12-03 11:36 误报过一次。
+                    if len(r) > 7 and r[0] == 0x13 and r[1] == 0x0A and r[5] == 0x05:
                         pct = r[6]
-                        # 链路刚唤醒时会先发一帧 13 0a 01 00 04 02 00 00，
-                        # 电量位是 0，这是「还没测出来」，不能用，继续等下一帧
                         if 1 <= pct <= 100:
                             best = pct
+                            charging = bool(r[7] & 0x10)
                             break
                 if best is not None:
                     break
             if best is not None:
                 self.fails = 0
-                if best != self.last:
-                    log("K98: 电量 %d%%" % best)
-                    self.last = best
-                return best, "电量"
+                note = "充电中" if charging else "电量"
+                if (best, note) != self.last:
+                    log("K98: 电量 %d%% %s" % (best, note))
+                    self.last = (best, note)
+                return best, note
             self.fails += 1
             log("K98: 未收到电量帧 (fails=%d)" % self.fails)
             return None, "休眠"
@@ -275,7 +285,11 @@ class G304Reader:
                 return None
             if r:
                 b = bytes(r)
-                if len(b) >= 5 and b[0] == 0x11 and b[1] == di:
+                # 必须同时匹配 feature index 和 function，只认 device index 太松：
+                # 鼠标移动/点击时主动推上来的 HID++ 事件帧也是 0x11 + 同一个 di，
+                # 被当成查询响应就会把事件载荷误读成电量。
+                if (len(b) >= 7 and b[0] == 0x11 and b[1] == di
+                        and b[2] == feature_index and (b[3] >> 4) == function):
                     return b
             time.sleep(0.004)
         return None
@@ -296,10 +310,17 @@ class G304Reader:
                 if not r or r[3] == 0x8F:
                     continue
                 level = r[4]
-                status = r[5] if len(r) > 5 else 0
+                # HID++ 2.0 0x1000 的响应是三个字节:
+                #   [4] discharge_level  当前电量（粗粒度百分比）
+                #   [5] next_level       下一个更低的电量阈值 —— 不是状态！
+                #   [6] status           0=放电 1=充电中 2=接近充满 3=已充满
+                # 原来把 r[5] 当状态：当前帧 5a 32 00 里 0x32=50 是下一档阈值，
+                # 若它恰好是 1 或 2 就会被误判成「充电中」。
+                status = r[6] if len(r) > 6 else 0
                 if 0 <= level <= 100:
                     self.fails = 0
-                    note = "充电中" if status in (1, 2) else "电量"
+                    note = {0: "电量", 1: "充电中", 2: "接近充满",
+                            3: "已充满", 4: "慢速充电"}.get(status, "电量")
                     if (level, note) != self.last:
                         log("G304: 电量 %d%% %s" % (level, note))
                         self.last = (level, note)

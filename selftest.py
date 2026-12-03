@@ -1,8 +1,9 @@
 """命令行自检：不开托盘，直接读三台设备电量，验证读取器是否正常。"""
 import sys
 import time
+from pathlib import Path
 
-sys.path.insert(0, r"D:\codeeeee\python_files\wireless_battery_tray")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from wireless_battery_tray import read_all
 
 t0 = time.time()
